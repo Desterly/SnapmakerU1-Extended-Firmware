@@ -43,13 +43,25 @@ Stock `home/lava/moonraker/moonraker/components/machine.py`:
 So the fix is a `sudo` binary that (a) exists, (b) translates the
 `systemctl` power commands to the BusyBox targets, and (c) runs them
 as root. A shell script cannot do (c) — scripts cannot be setuid —
-so the shim is a small compiled C binary, installed setuid root
-(mode `4755`, `root:root`) at `/usr/bin/sudo`.
+so the shim is a small compiled C binary, installed setuid root at
+`/usr/bin/sudo` with group `lava` and mode `4750`.
+
+Setuid alone is not enough for (c). A setuid binary gets an effective
+uid of 0 but keeps the caller's real uid, and BusyBox marks `reboot`,
+`poweroff` and `halt` as `BB_SUID_DROP` (`init/halt.c`): when the real
+uid is not 0, it switches back to the real uid before running them
+(`libbb/appletlib.c`, `check_suid`). Executed that way, `reboot` runs
+as `lava` and fails with "Operation not permitted". The shim therefore
+sets its real, effective and saved uid and gid to 0 and drops
+supplementary groups before executing the target. On a U1 the drop is
+visible with `su -s /bin/sh lava -c 'busybox id'`, which shows no
+`euid=0` even though `/bin/busybox` is setuid root.
 
 ## What ships
 
-- `src/sudo-shim.c` — the shim. Exact-argv allowlist only, no shell,
-  no PATH lookup, no extra arguments:
+- `src/sudo-shim.c` — the shim. Only root and uid 1000 (`lava`) may
+  call it; exact-argv allowlist only, no shell, no PATH lookup, no
+  extra arguments:
 
   | Invocation | Executes |
   |---|---|
@@ -62,15 +74,22 @@ so the shim is a small compiled C binary, installed setuid root
   Everything else — `systemctl restart …`, `systemctl --version`,
   `ls /root`, any shell, any flag or extra argument — is refused
   with exit code 1 and a message on stderr. Nothing is ever executed
-  except the three fixed power commands.
+  except the three fixed power commands. Before executing one, the
+  shim becomes real root (and verifies it), clears the environment,
+  sets a fixed `PATH`, `umask 022` and working directory `/`. Every
+  refusal, failure and executed command is logged to syslog
+  (`authpriv`), and errors also go to stderr, so they appear in
+  `moonraker.log`.
 
 - `scripts/01-build-sudo-shim.sh` — cross-compiles the shim with
   `aarch64-linux-gnu-gcc` from the dev image (see
   `.github/dev/Dockerfile`; the same toolchain the
   toolhead-simulator overlay already uses), statically linked so it
-  has no runtime libc dependency, and installs it with
-  `install -m 4755 -o root -g root`. The script verifies the
-  installed mode/owner and aborts the build otherwise.
+  has no runtime libc dependency, and installs it as `root:1000`
+  (`lava`) with mode `4750`, so the kernel only lets root and the
+  `lava` group execute it. The script first checks that the rootfs
+  `lava` account and group have id 1000, then verifies the installed
+  mode/owner, and aborts the build otherwise.
   `SUDO_SHIM_CC` overrides the compiler for local testing only.
 
 ## Design notes
@@ -78,17 +97,17 @@ so the shim is a small compiled C binary, installed setuid root
 - **Why setuid, and why it is safe here.** The privilege the shim
   grants is exactly one thing: rebooting, halting, or powering off
   the printer — the operations Fluidd's Host menu already offers to
-  any authenticated Fluidd user. The allowlist is the authorization;
-  there is no general root shell, no command injection surface (fixed
-  argv, `execv` on absolute paths), and no configuration to get
-  wrong. The stock rootfs already ships setuid-root binaries on the
-  same mechanism (`/bin/busybox` itself is mode 4755, as are `ping`,
-  `fusermount3`, and `dbus-daemon-launch-helper`).
+  any authenticated Fluidd user. Only root and the Moonraker service
+  account can run it (file mode plus a caller check in the binary),
+  and the allowlist limits what they can run; there is no general
+  root shell, no command injection surface (fixed argv, `execv` on
+  absolute paths, cleared environment), and no configuration to get
+  wrong.
 - **Why `-S` is accepted and its password ignored.** Moonraker
   passes `sudo -S <command>` only when a sudo password is configured
   (stock has none). The password would protect nothing here — the
-  only runnable commands are the power commands — so the shim skips
-  the flag and never reads stdin.
+  caller check and the allowlist already decide everything — so the
+  shim skips the flag and never reads stdin.
 - **Deliberately not covered.** `systemctl --version` and
   `ls /root` are used only by Moonraker's `/machine/sudo/info` probe
   and the sudo-password endpoint, never by reboot/shutdown, so the
@@ -100,19 +119,23 @@ so the shim is a small compiled C binary, installed setuid root
   Firmware Config (`21_actions_services.yaml`, direct
   `/etc/init.d/S6*` calls) and are untouched by this change.
 - **No Moonraker patch.** Patching the fork's `machine.py` to drop
-  the `sudo` prefix would rely on BusyBox's setuid behaviour for the
-  `lava` user and would fight upstream on every Moonraker bump. The
-  shim fixes the missing binary the log complains about and leaves
+  the `sudo` prefix would not help: Moonraker runs as `lava`, and
+  BusyBox drops `lava` back to its own uid for the power applets, so
+  a root helper is needed either way. The shim is that helper; it
+  fixes the missing binary the log complains about and leaves
   Moonraker alone.
 
 ## Tests
 
 `test/sudo_shim_test.py` is a stdlib-only harness (see
-`test/README.md`): 9 positive cases (every allowed invocation
-executes exactly the expected power target) and 23 negative cases
-(everything else refused, nothing executed), run against the real
-`sudo-shim.c` compiled natively with fake recorder targets — plus a
-`--mode stock` negative control that reproduces the reported
-`FileNotFoundError: 'sudo'` with a PATH containing no sudo and
-confirms the stock rootfs has neither `/usr/bin/sudo` nor
-`/usr/bin/systemctl`. No printer needed.
+`test/README.md`). It compiles the real `sudo-shim.c` natively and
+replaces the power targets with a recorder that reproduces BusyBox's
+`BB_SUID_DROP` handling, then records the ids, environment and
+working directory it ended up with. As any user it checks dispatch
+(9 allowed invocations, 23 refused ones that must run nothing). As
+root it also installs the shim setuid `root:<group>` mode `4750` in a
+temporary directory and checks, from separate test accounts, that the
+service account reaches the target as real root with a clean
+environment, that other users are refused, and that a missing setuid
+bit fails visibly. No printer needed, but see `test/README.md` for
+the on-printer check.
